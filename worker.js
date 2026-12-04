@@ -1,150 +1,114 @@
-const ROOM_PATH = /^\/room\/([A-Za-z0-9]{4,8})(\/log)?$/;
-const MAX_PEERS = 6;
-const DEFAULT_NAME = "ضيف";
-
+// TunFlix party worker v3 — host-only control, numeric rooms
 export class Room {
   constructor(state, env) {
     this.s = state;
     this.env = env;
   }
-
   async fetch(req) {
     const url = new URL(req.url);
-
     if (url.pathname.endsWith("/log")) {
-      if (url.searchParams.get("k") !== this.env.ADMIN_KEY) {
-        return new Response("no", { status: 403 });
-      }
-      return Response.json((await this.s.storage.get("log")) || []);
+      if (!this.env.ADMIN_KEY || url.searchParams.get("k") !== this.env.ADMIN_KEY) return new Response("no", { status: 403 });
+      return Response.json(await this.s.storage.get("log") || []);
     }
+    if (req.headers.get("Upgrade") !== "websocket") return new Response("ws only", { status: 426 });
 
-    if (req.headers.get("Upgrade") !== "websocket") {
-      return new Response("ws only", { status: 426 });
-    }
-    if (this.s.getWebSockets().length >= MAX_PEERS) {
-      return new Response("room full", { status: 403 });
-    }
-
-    const name = (url.searchParams.get("n") || DEFAULT_NAME).slice(0, 20);
-    const isHost = this.s.getWebSockets().length === 0;
+    const p = url.searchParams;
+    const name = (p.get("n") || "ضيف").slice(0, 20);
+    const hk = (p.get("hk") || "").slice(0, 60);
+    const wantNew = p.get("new") === "1";
+    const live = this.s.getWebSockets();
+    if (live.length >= 6) return new Response("room full", { status: 403 });
 
     const [client, server] = Object.values(new WebSocketPair());
     this.s.acceptWebSocket(server);
+
+    const hostKey = await this.s.storage.get("hk");
+    let isHost = false;
+    const reject = (c) => {
+      server.send(JSON.stringify({ t: "err", c }));
+      server.close(1000, c);
+      return new Response(null, { status: 101, webSocket: client });
+    };
+
+    if (hk && hostKey === hk) isHost = true;                       // host reconnect
+    else if (wantNew && hk && (!hostKey || live.length === 0)) {   // fresh room
+      await this.s.storage.delete(["st", "hist", "hn"]);
+      await this.s.storage.put("hk", hk);
+      isHost = true;
+    } else if (wantNew) return reject("taken");                    // code already used
+    else if (!hostKey) return reject("noroom");                    // joining nonexistent room
+
+    if (isHost) await this.s.storage.put("hn", name);
     server.serializeAttachment({ name, host: isHost });
 
-    // وقت الحالة المحفوظة نحسبو الوقت الحالي باش اللي يدخل بعد يلقى الفيلم في نفس الثانية
-    const saved = (await this.s.storage.get("st")) || null;
-    const st = saved && saved.playing ? { ...saved, pos: saved.pos + (Date.now() - saved.at) / 1000 } : saved;
-    const hist = ((await this.s.storage.get("hist")) || []).slice(-30);
-    server.send(JSON.stringify({ t: "hello", host: isHost, st, hist }));
+    let st = await this.s.storage.get("st") || null;
+    if (st && st.playing && !st.lobby) st = { ...st, pos: st.pos + (Date.now() - st.at) / 1000 };
 
+    server.send(JSON.stringify({
+      t: "hello",
+      host: isHost,
+      hostName: await this.s.storage.get("hn") || "",
+      peers: live.length + 1,
+      st,
+      hist: (await this.s.storage.get("hist") || []).slice(-30)
+    }));
     await this.log("join", name);
-    this.bc({ t: "peers", n: this.s.getWebSockets().length, who: name, ev: "join" });
+    this.bc({ t: "peers", n: live.length + 1, who: name, ev: "join" }, server);
     return new Response(null, { status: 101, webSocket: client });
   }
 
   async webSocketMessage(ws, raw) {
     let m;
-    try {
-      m = JSON.parse(raw);
-    } catch {
-      return;
-    }
+    try { m = JSON.parse(raw); } catch { return; }
     const att = ws.deserializeAttachment() || {};
     const name = att.name || "?";
 
     if (m.t === "chat") {
-      const text = String(m.text || "").trim().slice(0, 300);
+      const text = String(m.text || "").slice(0, 300);
       if (!text) return;
       const msg = { t: "chat", name, text, at: Date.now() };
-      const hist = (await this.s.storage.get("hist")) || [];
-      hist.push(msg);
-      await this.s.storage.put("hist", hist.slice(-100));
+      const h = await this.s.storage.get("hist") || [];
+      h.push(msg);
+      await this.s.storage.put("hist", h.slice(-100));
       await this.log("chat", name, text);
       this.bc(msg);
-      return;
-    }
-
-    // المتفرج ما يقدرش يشغل ولا يوقف ولا يبدّل الفيلم: غير الـ host
-    if (!att.host) return;
-
-    if (m.t === "ctl" || m.t === "open") {
-      const st = {
-        key: String(m.key || "").slice(0, 200),
-        ep: m.ep | 0,
-        pos: Number.isFinite(+m.pos) ? +m.pos : 0,
-        playing: !!m.playing,
-        lobby: !!m.lobby,
-        at: Date.now(),
-      };
+    } else if ((m.t === "ctl" || m.t === "open") && att.host) {   // host only
+      const st = { key: m.key, ep: m.ep | 0, pos: +m.pos || 0, playing: !!m.playing, at: Date.now() };
+      if (m.t === "open") st.lobby = !!m.lobby;
       await this.s.storage.put("st", st);
-      await this.log(m.t, name, JSON.stringify(st));
-      this.bc({ t: m.t, a: String(m.a || "").slice(0, 10), ...st, name }, ws);
-    } else if (m.t === "tick") {
-      // نبعثو الوقت الحالي كل شوية باش الكل يبقاو متزامنين بدون ما نكتبو في الـ storage
-      this.bc(
-        {
-          t: "tick",
-          key: String(m.key || "").slice(0, 200),
-          ep: m.ep | 0,
-          pos: Number.isFinite(+m.pos) ? +m.pos : 0,
-          playing: !!m.playing,
-        },
-        ws
-      );
+      if (m.a !== "sync") await this.log(m.t, name, JSON.stringify(st));
+      this.bc({ ...m, name }, ws);
     }
   }
 
   async webSocketClose(ws) {
     const att = ws.deserializeAttachment() || {};
     const name = att.name || "?";
-    try {
-      ws.close(1000);
-    } catch {}
     await this.log("leave", name);
-
-    const rest = this.s.getWebSockets().filter((w) => w !== ws);
-    let newHost = null;
-    if (att.host && rest.length) {
-      // إذا الـ host خرج، أول واحد باقي يولّي الـ host
-      const next = rest[0];
-      const nextAtt = next.deserializeAttachment() || {};
-      next.serializeAttachment({ ...nextAtt, host: true });
-      next.send(JSON.stringify({ t: "role", host: true }));
-      newHost = nextAtt.name || "?";
-    }
-    this.bc({ t: "peers", n: rest.length, who: name, ev: "leave", newHost }, ws);
+    const n = this.s.getWebSockets().filter(w => w !== ws && w.readyState === 1).length;
+    this.bc({ t: "peers", n, who: name, ev: "leave", hostLeft: !!att.host }, ws);
   }
-
-  async webSocketError(ws) {
-    await this.webSocketClose(ws);
-  }
+  async webSocketError(ws) { await this.webSocketClose(ws); }
 
   bc(obj, except) {
-    const data = JSON.stringify(obj);
-    for (const w of this.s.getWebSockets()) {
-      if (w === except) continue;
-      try {
-        w.send(data);
-      } catch {}
+    const d = JSON.stringify(obj);
+    for (const w of this.s.getWebSockets()) if (w !== except) {
+      try { w.send(d); } catch {}
     }
   }
-
   async log(type, name, data) {
-    const entries = (await this.s.storage.get("log")) || [];
-    entries.push({ at: new Date().toISOString(), type, name, data: data || "" });
-    await this.s.storage.put("log", entries.slice(-500));
+    const l = await this.s.storage.get("log") || [];
+    l.push({ at: new Date().toISOString(), type, name, data: data || "" });
+    await this.s.storage.put("log", l.slice(-500));
   }
 }
 
 export default {
   async fetch(req, env) {
     const url = new URL(req.url);
-    const match = url.pathname.match(ROOM_PATH);
-    if (!match) {
-      return new Response("TunFlix party", { status: 200 });
-    }
-    const id = env.ROOM.idFromName(match[1].toUpperCase());
+    const m = url.pathname.match(/^\/room\/([A-Za-z0-9]{4,8})(\/log)?$/);
+    if (!m) return new Response("TunFlix party", { status: 200 });
+    const id = env.ROOM.idFromName(m[1].toUpperCase());
     return env.ROOM.get(id).fetch(req);
-  },
+  }
 };

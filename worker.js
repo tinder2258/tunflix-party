@@ -72,6 +72,9 @@ export class Room {
       await this.s.storage.put("hist", h.slice(-100));
       await this.log("chat", name, text);
       this.bc(msg);
+    } else if (m.t === "react") {
+      const e = String(m.e || "").slice(0, 8);
+      if (e) this.bc({ t: "react", e, name });
     } else if ((m.t === "ctl" || m.t === "open") && att.host) {   // host only
       const st = { key: m.key, ep: m.ep | 0, pos: +m.pos || 0, playing: !!m.playing, at: Date.now() };
       if (m.t === "open") st.lobby = !!m.lobby;

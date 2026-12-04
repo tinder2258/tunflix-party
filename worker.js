@@ -49,12 +49,17 @@ export class Room {
       host: isHost,
       hostName: await this.s.storage.get("hn") || "",
       peers: live.length + 1,
+      names: [...this.names(server), name],
       st,
       hist: (await this.s.storage.get("hist") || []).slice(-30)
     }));
     await this.log("join", name);
-    this.bc({ t: "peers", n: live.length + 1, who: name, ev: "join" }, server);
+    this.bc({ t: "peers", n: live.length + 1, who: name, ev: "join", names: [...this.names(server), name] }, server);
     return new Response(null, { status: 101, webSocket: client });
+  }
+
+  names(except) {
+    return this.s.getWebSockets().filter(w => w !== except && w.readyState === 1).map(w => (w.deserializeAttachment() || {}).name || "?");
   }
 
   async webSocketMessage(ws, raw) {
@@ -89,7 +94,7 @@ export class Room {
     const name = att.name || "?";
     await this.log("leave", name);
     const n = this.s.getWebSockets().filter(w => w !== ws && w.readyState === 1).length;
-    this.bc({ t: "peers", n, who: name, ev: "leave", hostLeft: !!att.host }, ws);
+    this.bc({ t: "peers", n, who: name, ev: "leave", hostLeft: !!att.host, names: this.names(ws) }, ws);
   }
   async webSocketError(ws) { await this.webSocketClose(ws); }
 
